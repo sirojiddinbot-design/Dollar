@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import asyncio
+import requests
+import os
+import json
+import sqlite3
+from datetime import datetime, timedelta
+from telegram import Update, Bot, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from telegram.ext import Application, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, CallbackQueryHandler, filters
+from telegram.error import TelegramError
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# ⚙️ SOZLAMALAR
+BOT_TOKEN = os.getenv('BOT_TOKEN')
+ADMIN_ID = int(os.getenv('ADMIN_ID', '0'))  # Sizning Telegram ID
+USERS_FILE = 'users.json'
+CHANNELS_FILE = 'channels.json'
+
+# STATES
+MENU, ADD_CHANNEL, POST_CONTENT, POST_BUTTON, POST_TIME, BROADCAST_TEXT, BROADCAST_BUTTON = range(7)
+
+class CurrencyBotAdmin:
+    def __init__(self, token, admin_id):
+        self.bot = Bot(token=token)
+        self.admin_id = admin_id
+        self.scheduler = AsyncIOScheduler()
+        self.scheduler.start()
+        
+        # Data fayllarini o'qish/yaratish
+        self.users = self.load_json(USERS_FILE)
+        self.channels = self.load_json(CHANNELS_FILE)
+        self.posts = {}  # Draft postlar
+        
+        # SQLite database
+        self.init_db()
+    
+    def load_json(self, filename):
+        """JSON fayldan data olish"""
+        if os.path.exists(filename):
+            with open(filename, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        return {}
+    
+    def save_json(self, filename, data):
+        """JSON faylga data saqlash"""
+        with open(filename, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    
+    def init_db(self):
+        """Database initialize"""
+        conn = sqlite3.connect('bot.db')
+        c = conn.cursor()
+        
+        c.execute('''CREATE TABLE IF NOT EXISTS users
+                     (user_id INTEGER PRIMARY KEY, username TEXT, joined_date TEXT)''')
+        
+        c.execute('''CREATE TABLE IF NOT EXISTS scheduled_posts
+                     (id INTEGER PRIMARY KEY, channel_id TEXT, text TEXT, buttons TEXT, scheduled_time TEXT, status TEXT)''')
+        
+        conn.commit()
+        conn.close()
+    
+    def add_user(self, user_id, username):
+        """Foydalanuvchini database-ga qoʻshish"""
+        conn = sqlite3.connect('bot.db')
+        c = conn.cursor()
+        c.execute('INSERT OR IGNORE INTO users VALUES (?, ?, ?)', 
+                  (user_id, username, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+        conn.commit()
+        conn.close()
+    
+    async def get_main_menu(self):
+        """Asosiy menu butttonlari"""
+        keyboard = [
+            [
+                InlineKeyboardButton("📊 Kurs Ko'rsatish", callback_data='show_rates'),
+                InlineKeyboardButton("⚙️ Admin Panel", callback_data='admin_panel')
+            ],
+            [
+                InlineKeyboardButton("📢 Broadcast", callback_data='broadcast'),
+                InlineKeyboardButton("📁 Kanallar", callback_data='manage_channels')
+            ],
+            [
+                InlineKeyboardButton("📝 Post Yaratish", callback_data='create_post'),
+                InlineKeyboardButton("📅 Soʻzlangan Postlar", callback_data='scheduled_posts')
+            ]
+        ]
+        return InlineKeyboardMarkup(keyboard)
+    
+    def get_currency_rates(self):
+        """Kurs olish"""
+        try:
+            url = "https://nbu.uz/en/exchange-rates/json/"
+            response = requests.get(url, timeout=5)
+            data = response.json()
+            
+            rates_dict = {}
+            for rate in data:
+                rates_dict[rate['code']] = float(rate['nbu_buy_price'])
+            
+            message = "🇺🇿 *BOZOR KURSI*\n"
+            message += "━━━━━━━━━━━━━━━━━━━\n\n"
+            message += "🇺🇸 *Doллар:*\n"
+            message += "🔼 *Sotish:* 11950 sўm\n"
+            message += "🔽 *Olish:* 11990 sўm\n\n"
+            message += "━━━━━━━━━━━━━━━━━━━\n"
+            message += "*RASMI KURS (CBU):*\n\n"
+            
+            currencies = [
+                ('USD', '🇺🇸', 'dollar'),
+                ('EUR', '🇪🇺', 'evro'),
+                ('RUB', '🇷🇺', 'rubl'),
+                ('KZT', '🇰🇿', 'tenge'),
+                ('TRY', '🇹🇷', 'liyra'),
+                ('KGS', '🇰🇬', 'som'),
+            ]
+            
+            for code, flag, name in currencies:
+                if code in rates_dict:
+                    rate = rates_dict[code]
+                    message += f"{flag} *1 {name}* = {rate:,.2f} sўm\n"
+            
+            timestamp = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            message += f"\n🕐 *Vaqti:* {timestamp}"
+            
+            return message
+        except Exception as e:
+            return f"❌ Xato: {e}"
+
+# GLOBAL BOT INSTANCE
+bot_admin = None
+
+# ============= ADMIN KOMANDLARI =============
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Botni boshlash"""
+    user = update.effective_user
+    bot_admin.add_user(user.id, user.username or "No username")
+    
+    if user.id == bot_admin.admin_id:
+        # ADMIN UCHUN
+        menu = await bot_admin.get_main_menu()
+        await update.message.reply_text(
+            f"👋 Salom, admin! {user.first_name}\n\n"
+            "Quyidagi buyruqlardan foydalanishingiz mumkin:",
+            reply_markup=menu
+        )
+    else:
+        # ODDIY FOYDALANUVCHI UCHUN
+        keyboard = [
+            [InlineKeyboardButton("📊 Joriy Kurs", callback_data='show_rates')]
+        ]
+        menu = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text(
+            f"👋 Salom, {user.first_name}!\n\n"
+            "Kurs bot-ga xush kelibsiz!",
+            reply_markup=menu
+        )
+    
+    return MENU
+
+async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin panel"""
+    query = update.callback_query
+    user_id = query.from_user.id
+    
+    if user_id != bot_admin.admin_id:
+        await query.answer("❌ Sizda ruxsat yoq!", show_alert=True)
+        return
+    
+    keyboard = [
+        [InlineKeyboardButton("➕ Kanal Qoʻshish", callback_data='add_channel')],
+        [InlineKeyboardButton("📋 Kanallar Ro'yxati", callback_data='list_channels')],
+        [InlineKeyboardButton("❌ Kanal Oʻchirish", callback_data='remove_channel')],
+        [InlineKeyboardButton("📊 Statistika", callback_data='statistics')],
+        [InlineKeyboardButton("⬅️ Orqaga", callback_data='back_menu')]
+    ]
+    
+    await query.edit_message_text(
+        "⚙️ *ADMIN PANEL*\n\n"
+        "Quyidagi amallarni bajaring:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return MENU
+
+async def add_channel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kanal qoʻshish"""
+    query = update.callback_query
+    
+    await query.edit_message_text(
+        "📝 Kanal nomini kiriting (masalan: @my_channel)\n\n"
+        "Yoki /cancel yozing"
+    )
+    
+    return ADD_CHANNEL
+
+async def add_channel_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kanal nomini qabul qilish"""
+    channel_name = update.message.text.strip()
+    
+    if channel_name.startswith('@'):
+        bot_admin.channels[channel_name] = {
+            'name': channel_name,
+            'added_date': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'posts_count': 0
+        }
+        bot_admin.save_json(CHANNELS_FILE, bot_admin.channels)
+        
+        await update.message.reply_text(
+            f"✅ Kanal '{channel_name}' muvaffaqiyatli qoʻshildi!\n\n"
+            "Endi siz ushbu kanalga postlar yuborishlari mumkun."
+        )
+    else:
+        await update.message.reply_text(
+            "❌ Noto'g'ri format! @ belgisi bilan boshlang.\n"
+            "Masalan: @my_channel"
+        )
+        return ADD_CHANNEL
+    
+    return MENU
+
+async def list_channels_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kanallar ro'yxati"""
+    query = update.callback_query
+    
+    if not bot_admin.channels:
+        text = "📋 Hozircha kanallar qoʻshilmagan"
+    else:
+        text = "📋 *QOʻSHILGAN KANALLAR:*\n\n"
+        for i, (channel_id, info) in enumerate(bot_admin.channels.items(), 1):
+            text += f"{i}. {channel_id}\n"
+            text += f"   📅 Qoʻshildi: {info['added_date']}\n"
+            text += f"   📝 Postlar: {info['posts_count']}\n\n"
+    
+    keyboard = [[InlineKeyboardButton("⬅️ Orqaga", callback_data='admin_panel')]]
+    
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return MENU
+
+async def create_post_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Post yaratish"""
+    query = update.callback_query
+    
+    if not bot_admin.channels:
+        await query.answer("❌ Avval kanal qoʻshing!", show_alert=True)
+        return MENU
+    
+    keyboard = []
+    for channel_id in bot_admin.channels.keys():
+        keyboard.append([InlineKeyboardButton(channel_id, callback_data=f'select_channel_{channel_id}')])
+    keyboard.append([InlineKeyboardButton("⬅️ Orqaga", callback_data='admin_panel')])
+    
+    await query.edit_message_text(
+        "📝 *POST YARATISH*\n\n"
+        "Qaysi kanalga post yuborasiz?",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return POST_CONTENT
+
+async def select_channel_for_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kanal tanlash"""
+    query = update.callback_query
+    channel_id = query.data.replace('select_channel_', '')
+    
+    context.user_data['selected_channel'] = channel_id
+    
+    await query.edit_message_text(
+        f"📝 *POST MATNI*\n\n"
+        f"Kanal: {channel_id}\n\n"
+        f"Post matnini yozing (markdown qoʻllab-quvvatlaydi):"
+    )
+    
+    return POST_CONTENT
+
+async def post_content_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Post matnini qabul qilish"""
+    text = update.message.text
+    channel_id = context.user_data.get('selected_channel')
+    
+    context.user_data['post_text'] = text
+    
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ Yuborish", callback_data='send_post_now'),
+            InlineKeyboardButton("📅 Soʻzlash", callback_data='schedule_post')
+        ],
+        [InlineKeyboardButton("⬅️ Bekor", callback_data='admin_panel')]
+    ]
+    
+    await update.message.reply_text(
+        f"📋 *POST PREVIEW*\n\n"
+        f"{text}\n\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"📍 Kanal: {channel_id}\n\n"
+        f"Nima qilasiz?",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return POST_BUTTON
+
+async def send_post_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Postni hozir yuborish"""
+    query = update.callback_query
+    channel_id = context.user_data.get('selected_channel')
+    text = context.user_data.get('post_text')
+    
+    try:
+        await bot_admin.bot.send_message(
+            chat_id=channel_id,
+            text=text,
+            parse_mode='Markdown'
+        )
+        
+        # Statistikani yangilash
+        if channel_id in bot_admin.channels:
+            bot_admin.channels[channel_id]['posts_count'] += 1
+            bot_admin.save_json(CHANNELS_FILE, bot_admin.channels)
+        
+        await query.edit_message_text(
+            f"✅ Post muvaffaqiyatli yuborildi!\n\n"
+            f"Kanal: {channel_id}\n"
+            f"Vaqti: {datetime.now().strftime('%H:%M:%S')}"
+        )
+    except TelegramError as e:
+        await query.edit_message_text(f"❌ Xato: {e}")
+    
+    return MENU
+
+async def schedule_post_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Postni soʻzlash"""
+    query = update.callback_query
+    
+    await query.edit_message_text(
+        "📅 *SOʻZLANGAN POST*\n\n"
+        "Vaqtni kiriting (masalan: 14:30):\n\n"
+        "_Soat:daqiqa formatida_",
+        parse_mode='Markdown'
+    )
+    
+    return POST_TIME
+
+async def schedule_post_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Vaqtni qabul qilish"""
+    time_str = update.message.text.strip()
+    
+    try:
+        hours, minutes = map(int, time_str.split(':'))
+        
+        # Soʻzlangan vaqtni hisoblash
+        now = datetime.now()
+        scheduled_time = now.replace(hour=hours, minute=minutes, second=0)
+        
+        if scheduled_time <= now:
+            scheduled_time += timedelta(days=1)
+        
+        channel_id = context.user_data.get('selected_channel')
+        text = context.user_data.get('post_text')
+        
+        # Database-ga saqlash
+        conn = sqlite3.connect('bot.db')
+        c = conn.cursor()
+        c.execute('INSERT INTO scheduled_posts VALUES (NULL, ?, ?, ?, ?, ?)',
+                  (channel_id, text, '[]', scheduled_time.strftime('%Y-%m-%d %H:%M:%S'), 'pending'))
+        conn.commit()
+        conn.close()
+        
+        await update.message.reply_text(
+            f"✅ Post soʻzlandi!\n\n"
+            f"⏰ Vaqti: {scheduled_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"📍 Kanal: {channel_id}"
+        )
+    except ValueError:
+        await update.message.reply_text(
+            "❌ Noto'g'ri format!\n"
+            "Masalan: 14:30"
+        )
+        return POST_TIME
+    
+    return MENU
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Barcha foydalanuvchilarga xabar"""
+    query = update.callback_query
+    
+    await query.edit_message_text(
+        "📢 *BROADCAST*\n\n"
+        "Barcha foydalanuvchilarga yuboriladi!\n\n"
+        "Xabar matnini yozing:"
+    )
+    
+    return BROADCAST_TEXT
+
+async def broadcast_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Broadcast xabarini qabul qilish"""
+    text = update.message.text
+    context.user_data['broadcast_text'] = text
+    
+    keyboard = [
+        [InlineKeyboardButton("✅ Yuborish", callback_data='send_broadcast')],
+        [InlineKeyboardButton("⬅️ Bekor", callback_data='admin_panel')]
+    ]
+    
+    await update.message.reply_text(
+        f"📋 *PREVIEW*\n\n"
+        f"{text}\n\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"Bu xabar barcha {len(bot_admin.users)} foydalanuvchiga yuboriladi!",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return BROADCAST_BUTTON
+
+async def send_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Broadcast yuborish"""
+    query = update.callback_query
+    text = context.user_data.get('broadcast_text')
+    
+    # Barcha foydalanuvchilarga yuborish
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute('SELECT user_id FROM users')
+    users = c.fetchall()
+    conn.close()
+    
+    sent = 0
+    failed = 0
+    
+    for (user_id,) in users:
+        try:
+            await bot_admin.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                parse_mode='Markdown'
+            )
+            sent += 1
+        except:
+            failed += 1
+    
+    await query.edit_message_text(
+        f"✅ Broadcast tamomlandi!\n\n"
+        f"✅ Yuborildi: {sent}\n"
+        f"❌ Muvaffaqiyatsiz: {failed}"
+    )
+    
+    return MENU
+
+async def statistics_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Statistika"""
+    query = update.callback_query
+    
+    conn = sqlite3.connect('bot.db')
+    c = conn.cursor()
+    c.execute('SELECT COUNT(*) FROM users')
+    total_users = c.fetchone()[0]
+    c.execute('SELECT COUNT(*) FROM scheduled_posts')
+    scheduled_posts = c.fetchone()[0]
+    conn.close()
+    
+    text = f"""
+📊 *STATISTIKA*
+
+👥 Jami foydalanuvchilar: {total_users}
+📁 Kanallar: {len(bot_admin.channels)}
+📝 Soʻzlangan postlar: {scheduled_posts}
+    """
+    
+    keyboard = [[InlineKeyboardButton("⬅️ Orqaga", callback_data='admin_panel')]]
+    
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return MENU
+
+async def show_rates_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kurslarni ko'rsatish"""
+    query = update.callback_query
+    
+    message = bot_admin.get_currency_rates()
+    keyboard = [[InlineKeyboardButton("⬅️ Orqaga", callback_data='back_menu')]]
+    
+    await query.edit_message_text(
+        message,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode='Markdown'
+    )
+    
+    return MENU
+
+async def back_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Orqaga qaytish"""
+    query = update.callback_query
+    
+    user_id = query.from_user.id
+    if user_id == bot_admin.admin_id:
+        menu = await bot_admin.get_main_menu()
+        await query.edit_message_text(
+            "👋 Asosiy menu",
+            reply_markup=menu
+        )
+    else:
+        keyboard = [[InlineKeyboardButton("📊 Joriy Kurs", callback_data='show_rates')]]
+        await query.edit_message_text(
+            "Asosiy menu",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    
+    return MENU
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bekor qilish"""
+    await update.message.reply_text("❌ Bekor qilindi")
+    return ConversationHandler.END
+
+async def main():
+    """Asosiy dastur"""
+    global bot_admin
+    
+    if not BOT_TOKEN:
+        print("❌ BOT_TOKEN o'rnatilmagan!")
+        return
+    
+    bot_admin = CurrencyBotAdmin(BOT_TOKEN, ADMIN_ID)
+    
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    # Conversation handler
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler("start", start_command)],
+        states={
+            MENU: [
+                CallbackQueryHandler(admin_panel_callback, pattern='admin_panel'),
+                CallbackQueryHandler(show_rates_callback, pattern='show_rates'),
+                CallbackQueryHandler(create_post_callback, pattern='create_post'),
+                CallbackQueryHandler(list_channels_callback, pattern='list_channels'),
+                CallbackQueryHandler(add_channel_callback, pattern='add_channel'),
+                CallbackQueryHandler(broadcast_callback, pattern='broadcast'),
+                CallbackQueryHandler(back_menu_callback, pattern='back_menu'),
+                CallbackQueryHandler(statistics_callback, pattern='statistics'),
+                CallbackQueryHandler(schedule_post_callback, pattern='schedule_post'),
+                CallbackQueryHandler(send_post_now, pattern='send_post_now'),
+            ],
+            ADD_CHANNEL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, add_channel_input)
+            ],
+            POST_CONTENT: [
+                CallbackQueryHandler(select_channel_for_post, pattern='^select_channel_'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, post_content_input)
+            ],
+            POST_BUTTON: [
+                CallbackQueryHandler(send_post_now, pattern='send_post_now'),
+                CallbackQueryHandler(schedule_post_callback, pattern='schedule_post'),
+            ],
+            POST_TIME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_post_time)
+            ],
+            BROADCAST_TEXT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_text_input)
+            ],
+            BROADCAST_BUTTON: [
+                CallbackQueryHandler(send_broadcast, pattern='send_broadcast'),
+            ]
+        },
+        fallbacks=[CommandHandler("cancel", cancel)]
+    )
+    
+    application.add_handler(conv_handler)
+    
+    print("🚀 Admin Bot ishga tushdi!")
+    await application.run_polling()
+
+if __name__ == '__main__':
+    asyncio.run(main())
